@@ -15,14 +15,18 @@ class ApiController
             exit;
         }
 
+        // Globale Drosselung je Quell-IP – schützt u.a. /auth/token vor Brute-Force,
+        // da API-Token seit v1.5 nicht mehr automatisch ablaufen.
+        RateLimiter::enforceIpThrottle($_SERVER['REMOTE_ADDR'] ?? '');
+
         $path   = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
         $method = $_SERVER['REQUEST_METHOD'];
 
         try {
             // POST /api/trips/upload – ESP32-Kompatibilitäts-Endpunkt (multipart/form-data)
             if ($method === 'POST' && rtrim($path, '/') === '/api/trips/upload') {
-                Auth::authenticateApi();
-                self::handleEsp32Upload();
+                $apiUser = Auth::authenticateApi();
+                self::handleEsp32Upload($apiUser);
                 return;
             }
 
@@ -96,18 +100,17 @@ class ApiController
             self::error(401, 'Ungültige Zugangsdaten');
         }
 
-        $rawToken = Auth::generateApiToken();
-        $hash     = Auth::hashToken($rawToken);
-        $expires  = date('Y-m-d\TH:i:s\Z', time() + API_TOKEN_LIFETIME);
-
+        $rawToken  = Auth::generateApiToken();
+        $hash      = Auth::hashToken($rawToken);
         Database::query(
-            'UPDATE users SET api_token_hash = ? WHERE id = ?',
+            'UPDATE users SET api_token_hash = ?, api_token_expires_at = NULL WHERE id = ?',
             [$hash, $row['id']]
         );
 
         self::json([
             'token'      => $rawToken,
-            'expires_at' => $expires,
+            'expires_at' => null,
+            'validity'   => 'unlimited',
             'note'       => 'Token im Header senden: Authorization: Bearer <token>',
         ], 200);
     }
@@ -116,6 +119,8 @@ class ApiController
 
     private static function handleCreateTrip(array $apiUser): void
     {
+        self::enforceUploadHardening((int)$apiUser['id']);
+
         $body = self::readJson();
 
         $required = ['machine_id', 'field_name', 'started_at'];
@@ -125,14 +130,12 @@ class ApiController
             }
         }
 
-        // Datumsformat validieren
         foreach (['started_at', 'ended_at'] as $f) {
             if (!empty($body[$f]) && !self::isValidDatetime($body[$f])) {
                 self::error(400, "Ungültiges Datumsformat für $f (ISO 8601 erwartet)");
             }
         }
 
-        // Typ-Validierung GPS-Punkte
         if (!empty($body['gps_points'])) {
             foreach ($body['gps_points'] as $i => $p) {
                 if (!isset($p['timestamp'], $p['lat'], $p['lon'])) {
@@ -144,7 +147,6 @@ class ApiController
             }
         }
 
-        // Typ-Validierung Ereignisse
         $allowedTypes = ['fault', 'blower', 'info', 'warning'];
         if (!empty($body['events'])) {
             foreach ($body['events'] as $i => $ev) {
@@ -158,6 +160,7 @@ class ApiController
         }
 
         $tripId = TripRepository::createTrip($body);
+        RateLimiter::markUpload((int)$apiUser['id']);
 
         self::json([
             'trip_id' => $tripId,
@@ -241,108 +244,110 @@ class ApiController
         self::json(['message' => 'Fahrt abgeschlossen']);
     }
 
-    // ─── Hilfsmethoden ────────────────────────────────────────────────────────
-
-    // ─── POST /api/trips/upload – ESP32 multipart/form-data Upload ───────────────
+    // ─── POST /api/trips/upload – ESP32 multipart/form-data Upload ────────────
     //
-    // Das ESP32-Gerät sendet:
-    //   trip_id          (string)    Fahrt-ID, z.B. "M01-B000001-F0001"
-    //   device_id        (string)    Geräte-ID
-    //   metadata         (JSON-Datei) Metadaten der Fahrt
-    //   gps_csv          (CSV-Datei)  GPS-Spur
-    //   main_events_csv  (CSV-Datei)  Hauptsignal-Ereignisse (Störungen)
-    //   sensor_events_csv(CSV-Datei)  Sensor-Auslösungen
-    //   combined_geojson (Datei)      GeoJSON (wird hier ignoriert)
+    // Unterstützt:
+    //   trip_id           (string)    Fahrt-ID, z.B. "M01-B000001-F0001"
+    //   device_id         (string)    Geräte-ID
+    //   metadata          (Datei)     JSON oder Key=Value Text (ESP32 meta.txt)
+    //   gps_csv           (CSV-Datei) GPS-Spur
+    //   main_events_csv   (CSV-Datei) Hauptsignal-Ereignisse
+    //   sensor_events_csv (CSV-Datei) Sensor-Auslösungen
+    //   combined_geojson  (Datei)     wird ignoriert
 
-    private static function handleEsp32Upload(): void
+    private static function handleEsp32Upload(array $apiUser): void
     {
-        // Metadaten lesen
+        self::enforceUploadHardening((int)$apiUser['id']);
+
+        // Metadaten lesen – unterstützt JSON und Key=Value (ESP32 meta.txt)
         $metadata = [];
         if (!empty($_FILES['metadata']['tmp_name'])) {
-            $raw = file_get_contents($_FILES['metadata']['tmp_name']);
-            $metadata = json_decode($raw, true) ?? [];
+            $raw      = file_get_contents($_FILES['metadata']['tmp_name']);
+            $metadata = self::parseMetadata($raw);
         }
 
-        $tripId   = $_POST['trip_id']  ?? $metadata['trip_id']  ?? '';
-        $deviceId = $_POST['device_id'] ?? $metadata['device_id'] ?? '';
+        $tripId   = trim($_POST['trip_id']  ?? $metadata['trip_id']  ?? '');
+        $deviceId = trim($_POST['device_id'] ?? $metadata['device_id'] ?? $metadata['module'] ?? 'ESP32');
 
         if (!$tripId) {
             self::error(400, 'trip_id fehlt');
         }
 
-        // Doppelten Upload verhindern (trip_id ist unique-ähnlich über machine_id + field)
+        // Duplikat-Check über esp32_trip_id-Spalte
         $existing = Database::fetchOne(
-            "SELECT id FROM trips WHERE machine_id = ? AND notes LIKE ?",
-            [$deviceId ?: 'ESP32', '%esp32_trip_id=' . $tripId . '%']
+            "SELECT id FROM trips WHERE esp32_trip_id = ?",
+            [$tripId]
         );
         if ($existing) {
+            RateLimiter::markUpload((int)$apiUser['id']);
             self::json([
-                'trip_id'  => (int)$existing['id'],
-                'message'  => 'Fahrt bereits vorhanden (doppelter Upload ignoriert)',
-                'skipped'  => true,
+                'trip_id' => (int)$existing['id'],
+                'message' => 'Fahrt bereits vorhanden (doppelter Upload ignoriert)',
+                'skipped' => true,
             ], 200);
         }
 
         // GPS-CSV parsen
-        $gpsPoints = [];
+        $gpsPoints   = [];
         $maxUptimeMs = 0;
         if (!empty($_FILES['gps_csv']['tmp_name'])) {
             $gpsPoints   = self::parseGpsCsv($_FILES['gps_csv']['tmp_name']);
             $maxUptimeMs = !empty($gpsPoints) ? max(array_column($gpsPoints, '_uptime_ms')) : 0;
         }
 
-        // Zeitbasis schätzen: uploaded_at minus letzter Uptime-Wert
-        $uploadedAt = $metadata['uploaded_at'] ?? date('Y-m-d\TH:i:s\Z');
-        $baseTs     = strtotime($uploadedAt) - (int)($maxUptimeMs / 1000);
+        // Zeitbasis bestimmen: bevorzuge echten GNSS-Timestamp aus Metadaten
+        $baseTs = self::resolveBaseTimestamp($metadata, $maxUptimeMs);
 
         // GPS-Punkte mit echten Timestamps versehen, _uptime_ms entfernen
+        $startUptimeMs = !empty($gpsPoints) ? $gpsPoints[0]['_uptime_ms'] : 0;
         foreach ($gpsPoints as &$pt) {
-            $ts = $baseTs + (int)($pt['_uptime_ms'] / 1000);
+            $ts = $baseTs + (int)(($pt['_uptime_ms'] - $startUptimeMs) / 1000);
             $pt['timestamp'] = date('Y-m-d H:i:s', $ts);
             unset($pt['_uptime_ms']);
         }
         unset($pt);
 
-        // Trip-Start/-Ende aus GPS-Punkten ableiten
+        // Trip-Start/-Ende
         $startedAt = $gpsPoints ? $gpsPoints[0]['timestamp']  : date('Y-m-d H:i:s', $baseTs);
-        $endedAt   = $gpsPoints ? end($gpsPoints)['timestamp'] : $uploadedAt;
+        $endedAt   = $gpsPoints ? end($gpsPoints)['timestamp'] : date('Y-m-d H:i:s');
 
-        // Hauptsignal-Ereignisse parsen (Störungen / erkannte Signale)
+        // Hauptsignal-Ereignisse parsen
         $events = [];
         if (!empty($_FILES['main_events_csv']['tmp_name'])) {
             $events = array_merge($events,
-                self::parseMainEventsCsv($_FILES['main_events_csv']['tmp_name'], $baseTs)
+                self::parseMainEventsCsv($_FILES['main_events_csv']['tmp_name'], $baseTs, $startUptimeMs)
             );
         }
 
-        // Sensor-Ereignisse parsen (Kanal-Auslösungen)
+        // Sensor-Ereignisse parsen
         if (!empty($_FILES['sensor_events_csv']['tmp_name'])) {
             $events = array_merge($events,
-                self::parseSensorEventsCsv($_FILES['sensor_events_csv']['tmp_name'], $baseTs)
+                self::parseSensorEventsCsv($_FILES['sensor_events_csv']['tmp_name'], $baseTs, $startUptimeMs)
             );
         }
 
         // Fahrt speichern
         $tripData = [
-            'machine_id'  => $deviceId ?: 'ESP32',
-            'field_name'  => $metadata['field_name'] ?? 'Unbekannt',
-            'started_at'  => $startedAt,
-            'ended_at'    => $endedAt,
-            'area_ha'     => null,
-            'seed_type'   => $metadata['crop_name'] ?? null,
-            'status'      => 'completed',
-            'notes'       => sprintf(
-                "esp32_trip_id=%s\nfirmware=%s\ngps_points=%d\nuploaded_at=%s",
-                $tripId,
+            'esp32_trip_id' => $tripId,
+            'machine_id'    => $deviceId,
+            'field_name'    => $metadata['field_name'] ?? $metadata['field'] ?? 'Unbekannt',
+            'started_at'    => $startedAt,
+            'ended_at'      => $endedAt,
+            'area_ha'       => null,
+            'seed_type'     => $metadata['crop_name'] ?? $metadata['crop'] ?? null,
+            'status'        => 'completed',
+            'notes'         => sprintf(
+                "firmware=%s\ngps_points=%d\nuploaded_at=%s",
                 $metadata['firmware_version'] ?? '',
                 count($gpsPoints),
-                $uploadedAt
+                date('Y-m-d\TH:i:s\Z')
             ),
-            'gps_points'  => $gpsPoints,
-            'events'      => $events,
+            'gps_points' => $gpsPoints,
+            'events'     => $events,
         ];
 
         $newTripId = TripRepository::createTrip($tripData);
+        RateLimiter::markUpload((int)$apiUser['id']);
 
         self::json([
             'trip_id' => $newTripId,
@@ -354,9 +359,79 @@ class ApiController
         ], 201);
     }
 
+    // ─── Metadaten-Parser: JSON oder ESP32 Key=Value Text ─────────────────────
+
+    public static function parseMetadataPublic(string $raw): array
+    {
+        return self::parseMetadata($raw);
+    }
+
+    public static function parseGpsCsvPublic(string $file): array
+    {
+        return self::parseGpsCsv($file);
+    }
+
+    public static function parseMainEventsCsvPublic(string $file, int $baseTs, int $startUptimeMs): array
+    {
+        return self::parseMainEventsCsv($file, $baseTs, $startUptimeMs);
+    }
+
+    public static function parseSensorEventsCsvPublic(string $file, int $baseTs, int $startUptimeMs): array
+    {
+        return self::parseSensorEventsCsv($file, $baseTs, $startUptimeMs);
+    }
+
+    public static function resolveBaseTimestampPublic(array $metadata, int $maxUptimeMs): int
+    {
+        return self::resolveBaseTimestamp($metadata, $maxUptimeMs);
+    }
+
+    private static function parseMetadata(string $raw): array
+    {
+        // Versuche JSON
+        $json = json_decode($raw, true);
+        if (json_last_error() === JSON_ERROR_NONE && is_array($json)) {
+            return $json;
+        }
+
+        // Fallback: Key=Value (ESP32 meta.txt Format)
+        $meta = [];
+        foreach (explode("\n", trim($raw)) as $line) {
+            $line = trim($line);
+            if ($line === '' || !str_contains($line, '=')) {
+                continue;
+            }
+            [$k, $v] = explode('=', $line, 2);
+            $meta[trim($k)] = trim($v);
+        }
+        return $meta;
+    }
+
+    // ─── Zeitbasis ermitteln ──────────────────────────────────────────────────
+    // Reihenfolge: start_real_time aus Meta → uploaded_at - max_uptime → jetzt
+
+    private static function resolveBaseTimestamp(array $metadata, int $maxUptimeMs): int
+    {
+        // Echter GNSS-Timestamp aus Metadaten (nach Firmware-Anpassung verfügbar)
+        if (!empty($metadata['start_real_time']) && is_numeric($metadata['start_real_time'])) {
+            return (int)$metadata['start_real_time'];
+        }
+
+        // uploaded_at aus Metadaten (JSON-Upload von Firmware)
+        if (!empty($metadata['uploaded_at'])) {
+            $ts = strtotime($metadata['uploaded_at']);
+            if ($ts > 0 && $maxUptimeMs > 0) {
+                return $ts - (int)($maxUptimeMs / 1000);
+            }
+        }
+
+        // Fallback: Jetzt minus Fahrtdauer
+        return $maxUptimeMs > 0 ? time() - (int)($maxUptimeMs / 1000) : time();
+    }
+
     // ─── CSV-Parser: GPS-Log ──────────────────────────────────────────────────
-    // Spalten: uptime_ms,crop_name,field_name,latitude,longitude,accuracy_m,
-    //          speed_mps,heading_deg,satellites,live_mask,main_mask
+    // Spalten: index,uptime_ms,crop_name,latitude,longitude,accuracy_m,
+    //          speed_mps,heading_deg,satellites,source,live_mask,main_mask
 
     private static function parseGpsCsv(string $file): array
     {
@@ -364,7 +439,7 @@ class ApiController
         $handle = fopen($file, 'r');
         if (!$handle) return $points;
 
-        $header = fgetcsv($handle); // Header überspringen
+        $header = fgetcsv($handle);
         if (!$header) { fclose($handle); return $points; }
 
         $col = array_flip(array_map('trim', $header));
@@ -375,13 +450,17 @@ class ApiController
             $lon = isset($col['longitude']) ? (float)$row[$col['longitude']] : null;
             if (!$lat && !$lon) continue;
 
-            $speedMps   = isset($col['speed_mps']) ? (float)$row[$col['speed_mps']] : null;
-            $uptimeMs   = isset($col['uptime_ms']) ? (int)$row[$col['uptime_ms']]   : 0;
-            $mainMask   = isset($col['main_mask']) ? (int)$row[$col['main_mask']]   : 0;
+            $speedMps  = isset($col['speed_mps'])    ? (float)$row[$col['speed_mps']]    : null;
+            $uptimeMs  = isset($col['uptime_ms'])    ? (int)$row[$col['uptime_ms']]      : 0;
+            $mainMask  = isset($col['main_mask'])    ? (int)$row[$col['main_mask']]      : 0;
+            $accuracy  = isset($col['accuracy_m'])   ? (float)$row[$col['accuracy_m']]   : null;
+            $heading   = isset($col['heading_deg'])  ? (float)$row[$col['heading_deg']]  : null;
+            $sats      = isset($col['satellites'])   ? (int)$row[$col['satellites']]     : null;
+            $source    = isset($col['source'])       ? trim($row[$col['source']])         : null;
 
             $points[] = [
                 '_uptime_ms'           => $uptimeMs,
-                'timestamp'            => '',        // wird später gesetzt
+                'timestamp'            => '',
                 'lat'                  => $lat,
                 'lon'                  => $lon,
                 'speed_kmh'            => $speedMps !== null ? round($speedMps * 3.6, 2) : null,
@@ -389,6 +468,10 @@ class ApiController
                 'blower_pressure_mbar' => null,
                 'seed_rate_kgha'       => null,
                 'working'              => $mainMask > 0,
+                'accuracy_m'           => $accuracy,
+                'heading_deg'          => $heading,
+                'satellites'           => $sats,
+                'gps_source'           => ($source !== null) ? ($source === 'gnss' ? 1 : 0) : null,
             ];
         }
         fclose($handle);
@@ -396,10 +479,10 @@ class ApiController
     }
 
     // ─── CSV-Parser: Hauptsignal-Ereignisse ───────────────────────────────────
-    // Spalten: index,uptime_ms,channel,detected,crop_name,latitude,longitude,
-    //          accuracy_m,live_mask,main_mask
+    // Spalten: index,uptime_ms,channel,detected,crop_name,
+    //          latitude,longitude,accuracy_m,live_mask,main_mask
 
-    private static function parseMainEventsCsv(string $file, int $baseTs): array
+    private static function parseMainEventsCsv(string $file, int $baseTs, int $startUptimeMs): array
     {
         $events = [];
         $handle = fopen($file, 'r');
@@ -412,14 +495,14 @@ class ApiController
         while (($row = fgetcsv($handle)) !== false) {
             if (count($row) < 4) continue;
             $detected = isset($col['detected']) ? (int)$row[$col['detected']] : 0;
-            if (!$detected) continue; // nur "Erkannt"-Ereignisse
+            if (!$detected) continue;
 
             $uptimeMs = isset($col['uptime_ms']) ? (int)$row[$col['uptime_ms']] : 0;
             $channel  = isset($col['channel'])   ? (int)$row[$col['channel']]   : 0;
             $lat      = (isset($col['latitude'])  && $row[$col['latitude']] !== '')  ? (float)$row[$col['latitude']]  : null;
             $lon      = (isset($col['longitude']) && $row[$col['longitude']] !== '') ? (float)$row[$col['longitude']] : null;
 
-            $ts = $baseTs + (int)($uptimeMs / 1000);
+            $ts = $baseTs + (int)(($uptimeMs - $startUptimeMs) / 1000);
 
             $events[] = [
                 'timestamp' => date('Y-m-d H:i:s', $ts),
@@ -435,9 +518,11 @@ class ApiController
 
     // ─── CSV-Parser: Sensor-Ereignisse ────────────────────────────────────────
     // Spalten: index,start_uptime_ms,end_uptime_ms,duration_ms,duration_s,
-    //          channel,channel_name,crop_name,start_latitude,start_longitude,...
+    //          channel,channel_name,crop_name,start_latitude,start_longitude,
+    //          start_accuracy_m,end_latitude,end_longitude,end_accuracy_m,
+    //          live_mask_start,main_mask_start,live_mask_end,main_mask_end
 
-    private static function parseSensorEventsCsv(string $file, int $baseTs): array
+    private static function parseSensorEventsCsv(string $file, int $baseTs, int $startUptimeMs): array
     {
         $events = [];
         $handle = fopen($file, 'r');
@@ -450,15 +535,15 @@ class ApiController
         while (($row = fgetcsv($handle)) !== false) {
             if (count($row) < 6) continue;
 
-            $startMs     = isset($col['start_uptime_ms']) ? (int)$row[$col['start_uptime_ms']] : 0;
-            $durationS   = isset($col['duration_s'])      ? (float)$row[$col['duration_s']]    : 0;
-            $channelName = isset($col['channel_name'])    ? trim($row[$col['channel_name']])    : '';
-            $channel     = isset($col['channel'])         ? (int)$row[$col['channel']]          : 0;
+            $startMs     = isset($col['start_uptime_ms']) ? (int)$row[$col['start_uptime_ms']]   : 0;
+            $durationS   = isset($col['duration_s'])      ? (float)$row[$col['duration_s']]       : 0;
+            $channelName = isset($col['channel_name'])    ? trim($row[$col['channel_name']])       : '';
+            $channel     = isset($col['channel'])         ? (int)$row[$col['channel']]            : 0;
             $lat         = (isset($col['start_latitude'])  && $row[$col['start_latitude']] !== '')  ? (float)$row[$col['start_latitude']]  : null;
             $lon         = (isset($col['start_longitude']) && $row[$col['start_longitude']] !== '') ? (float)$row[$col['start_longitude']] : null;
 
             $label = $channelName ?: "Kanal $channel";
-            $ts    = $baseTs + (int)($startMs / 1000);
+            $ts    = $baseTs + (int)(($startMs - $startUptimeMs) / 1000);
 
             $events[] = [
                 'timestamp' => date('Y-m-d H:i:s', $ts),
@@ -471,6 +556,22 @@ class ApiController
         fclose($handle);
         return $events;
     }
+
+    // ─── Härtung für dauerhaft gültige Token ───────────────────────────────────
+    // Max. 1 Upload/Stunde je Token + Geo-Einschränkung (Default: nur EU), da API-Token
+    // seit v1.5 nicht mehr automatisch ablaufen (ESP32-Geräte im Feld sind schwer zu tauschen).
+
+    private static function enforceUploadHardening(int $userId): void
+    {
+        RateLimiter::enforceUploadInterval($userId);
+
+        $ip = $_SERVER['REMOTE_ADDR'] ?? '';
+        if (!GeoIp::isUploadAllowed($ip)) {
+            self::error(403, 'Upload aus diesem Land ist nicht zugelassen.');
+        }
+    }
+
+    // ─── Hilfsmethoden ────────────────────────────────────────────────────────
 
     private static function readJson(): array
     {

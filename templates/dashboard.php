@@ -25,19 +25,18 @@ function durationStr(?string $start, ?string $end): string {
 
 <div class="container-fluid itd-container">
 
-  <!-- Breadcrumb + Seitenkopf -->
   <div class="itd-page-header">
-    <div>
+    <div class="itd-page-heading">
+      <div class="itd-kicker">Landmaschinenmanager</div>
       <h1 class="itd-page-title">Fahrtenübersicht</h1>
       <p class="itd-page-sub">Alle übermittelten Fahrten · Stand: <?= date('d.m.Y, H:i') ?> Uhr</p>
     </div>
-    <div class="d-flex gap-2">
+    <div class="d-flex gap-2 itd-page-actions">
       <a href="/api/v1/trips?<?= http_build_query(array_merge($_GET, ['limit' => 1000])) ?>"
          target="_blank" class="btn btn-sm itd-btn-outline">📥 JSON Export</a>
     </div>
   </div>
 
-  <!-- KPI-Karten -->
   <div class="itd-kpi-grid">
     <div class="itd-kpi-card">
       <div class="itd-kpi-icon itd-kpi-green">🌾</div>
@@ -57,7 +56,7 @@ function durationStr(?string $start, ?string $end): string {
       <div class="itd-kpi-icon itd-kpi-red">⚠️</div>
       <div>
         <div class="itd-kpi-val"><?= $kpis['open_faults'] ?></div>
-        <div class="itd-kpi-label">Offene Störungen</div>
+        <div class="itd-kpi-label">Störungen (12 Monate)</div>
       </div>
     </div>
     <div class="itd-kpi-card">
@@ -117,17 +116,23 @@ function durationStr(?string $start, ?string $end): string {
             <th>Störungen</th>
             <th>Gebläse</th>
             <th>Status</th>
+            <th>Aktionen</th>
           </tr>
         </thead>
         <tbody>
           <?php if (empty($trips)): ?>
           <tr>
-            <td colspan="9" class="text-center text-muted py-4">Keine Fahrten gefunden.</td>
+            <td colspan="10" class="text-center text-muted py-4">Keine Fahrten gefunden.</td>
           </tr>
           <?php else: ?>
           <?php foreach ($trips as $t): ?>
           <tr class="itd-table-row" onclick="location.href='/trips/<?= $t['id'] ?>'">
-            <td class="text-muted small">#<?= $t['id'] ?></td>
+            <td class="text-muted small">
+              #<?= $t['id'] ?>
+              <?php if ($t['esp32_trip_id']): ?>
+              <br><span class="font-monospace" style="font-size:10px;" title="Geräte-Fahrt-ID"><?= e($t['esp32_trip_id']) ?></span>
+              <?php endif; ?>
+            </td>
             <td class="fw-semibold itd-color-green"><?= e($t['machine_id']) ?></td>
             <td><?= e($t['field_name']) ?></td>
             <td class="text-muted small">
@@ -152,6 +157,23 @@ function durationStr(?string $start, ?string $end): string {
               <?php endif; ?>
             </td>
             <td><?= statusBadge($t['status'], (int)$t['fault_count']) ?></td>
+            <td onclick="event.stopPropagation()">
+              <div class="itd-row-actions">
+                <a href="/trips/<?= $t['id'] ?>/pdf" class="btn btn-sm itd-btn-outline" title="Signiertes PDF exportieren">
+                  PDF
+                </a>
+                <?php if ($currentUser['role'] === 'admin'): ?>
+                <form method="post" action="/trips/<?= $t['id'] ?>" class="d-inline">
+                  <input type="hidden" name="_csrf" value="<?= e(Auth::csrfToken()) ?>">
+                  <input type="hidden" name="action" value="delete_trip">
+                  <button type="submit" class="btn btn-sm btn-outline-danger" title="Fahrt löschen"
+                          onclick="return confirm('Fahrt #<?= $t['id'] ?> dauerhaft löschen? Alle GPS-Punkte und Ereignisse werden unwiderruflich entfernt.')">
+                    Löschen
+                  </button>
+                </form>
+                <?php endif; ?>
+              </div>
+            </td>
           </tr>
           <?php endforeach; ?>
           <?php endif; ?>
@@ -193,6 +215,5 @@ function durationStr(?string $start, ?string $end): string {
 </div>
 
 </div><!-- .itd-page -->
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
 </body>
 </html>

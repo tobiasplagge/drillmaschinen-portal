@@ -26,6 +26,14 @@ if ($gpsCount > 0) {
     $avgSeedRate = array_sum(array_column($gpsPoints, 'seed_rate_kgha')) / $gpsCount;
 }
 
+// GPS-Qualität: nur Punkte mit gültigem Wert für Durchschnitt
+$accuracyVals  = array_filter(array_column($gpsPoints, 'accuracy_m'),  fn($v) => $v !== null && $v > 0);
+$satelliteVals = array_filter(array_column($gpsPoints, 'satellites'),  fn($v) => $v !== null && $v > 0);
+$gnssPoints    = array_filter($gpsPoints, fn($p) => ($p['gps_source'] ?? null) == 1);
+$avgAccuracy   = count($accuracyVals)  > 0 ? array_sum($accuracyVals)  / count($accuracyVals)  : null;
+$avgSatellites = count($satelliteVals) > 0 ? array_sum($satelliteVals) / count($satelliteVals) : null;
+$gnssRatio     = $gpsCount > 0 ? round(count($gnssPoints) / $gpsCount * 100) : null;
+
 // GPS-Punkte für Leaflet (komprimiert – nur lat/lon + Arbeitsstatus)
 $leafletPoints = array_map(fn($p) => [
     (float)$p['lat'],
@@ -83,10 +91,35 @@ require BASE_PATH . '/templates/layout.php';
         <?php endif; ?>
       </p>
     </div>
-    <div class="d-flex gap-2">
+    <div class="d-flex gap-2 align-items-center flex-wrap itd-page-actions">
       <a href="/api/v1/trips/<?= $trip['id'] ?>" target="_blank" class="btn btn-sm itd-btn-outline">
         📥 JSON Export
       </a>
+      <a href="/trips/<?= $trip['id'] ?>/pdf" class="btn btn-sm itd-btn-outline">
+        📄 Signiertes PDF
+      </a>
+      <?php if ($currentUser['role'] === 'admin'): ?>
+      <?php if (empty($trip['archived_at'])): ?>
+      <form method="post" action="/trips/<?= $trip['id'] ?>" class="d-inline">
+        <input type="hidden" name="_csrf" value="<?= e(Auth::csrfToken()) ?>">
+        <input type="hidden" name="action" value="archive_trip">
+        <button type="submit" class="btn btn-sm itd-btn-outline"
+                onclick="return confirm('Fahrt #<?= $trip['id'] ?> ins Archiv verschieben?')">
+          📦 Archivieren
+        </button>
+      </form>
+      <?php else: ?>
+      <span class="itd-badge itd-badge-warn">📦 Archiviert</span>
+      <?php endif; ?>
+      <form method="post" action="/trips/<?= $trip['id'] ?>" class="d-inline">
+        <input type="hidden" name="_csrf" value="<?= e(Auth::csrfToken()) ?>">
+        <input type="hidden" name="action" value="delete_trip">
+        <button type="submit" class="btn btn-sm btn-outline-danger"
+                onclick="return confirm('Fahrt #<?= $trip['id'] ?> dauerhaft löschen?\n\nAlle <?= number_format($gpsCount) ?> GPS-Punkte und alle Ereignisse werden unwiderruflich entfernt.')">
+          🗑 Löschen
+        </button>
+      </form>
+      <?php endif; ?>
     </div>
   </div>
 
@@ -114,7 +147,8 @@ require BASE_PATH . '/templates/layout.php';
 
         <!-- Karte -->
         <div class="itd-map-wrap">
-          <div id="map" style="height: 520px; width: 100%; border-radius: 10px;"></div>
+          <div id="map" class="itd-trip-map"
+               style="width:100%;height:clamp(280px,55vh,520px);min-height:280px;border-radius:10px;"></div>
         </div>
 
         <!-- Seitenleiste -->
@@ -133,6 +167,20 @@ require BASE_PATH . '/templates/layout.php';
             <div class="itd-info-row"><span>Fläche</span><strong><?= $trip['area_ha'] ? number_format((float)$trip['area_ha'], 1, ',', '.') . ' ha' : '–' ?></strong></div>
             <div class="itd-info-row"><span>GPS-Punkte</span><strong><?= number_format($gpsCount) ?></strong></div>
             <div class="itd-info-row"><span>Ø Geschwindigkeit</span><strong><?= $avgSpeed > 0 ? number_format($avgSpeed, 1, ',', '.') . ' km/h' : '–' ?></strong></div>
+            <?php if ($gnssRatio !== null): ?>
+            <div class="itd-info-row">
+              <span>GNSS-Qualität</span>
+              <strong class="<?= $gnssRatio >= 90 ? 'itd-color-green' : ($gnssRatio >= 60 ? 'itd-color-amber' : 'itd-color-red') ?>">
+                <?= $gnssRatio ?> %
+              </strong>
+            </div>
+            <?php endif; ?>
+            <?php if ($avgAccuracy !== null): ?>
+            <div class="itd-info-row"><span>Ø Genauigkeit</span><strong>± <?= number_format($avgAccuracy, 1, ',', '.') ?> m</strong></div>
+            <?php endif; ?>
+            <?php if ($avgSatellites !== null): ?>
+            <div class="itd-info-row"><span>Ø Satelliten</span><strong><?= number_format($avgSatellites, 0) ?></strong></div>
+            <?php endif; ?>
           </div>
 
           <?php if ($trip['seed_type'] || $trip['working_width_m'] || $trip['blower_pressure_mbar']): ?>
@@ -315,7 +363,10 @@ require BASE_PATH . '/templates/layout.php';
         <div class="col-md-6">
           <div class="itd-card p-3">
             <div class="itd-info-title mb-2">📋 Fahrtdaten</div>
-            <div class="itd-info-row"><span>Fahrt-ID</span><strong>#<?= $trip['id'] ?></strong></div>
+            <div class="itd-info-row"><span>Portal-ID</span><strong>#<?= $trip['id'] ?></strong></div>
+            <?php if ($trip['esp32_trip_id']): ?>
+            <div class="itd-info-row"><span>Geräte-ID</span><strong class="font-monospace small"><?= e($trip['esp32_trip_id']) ?></strong></div>
+            <?php endif; ?>
             <div class="itd-info-row"><span>Maschine</span><strong><?= e($trip['machine_id']) ?> – <?= e($trip['machine_name'] ?? '') ?></strong></div>
             <div class="itd-info-row"><span>Schlag</span><strong><?= e($trip['field_name']) ?></strong></div>
             <div class="itd-info-row"><span>Start</span><strong><?= (new DateTime($trip['started_at']))->format('d.m.Y H:i') ?></strong></div>
@@ -323,6 +374,20 @@ require BASE_PATH . '/templates/layout.php';
             <div class="itd-info-row"><span>Dauer</span><strong><?= $duration ?></strong></div>
             <div class="itd-info-row"><span>Fläche</span><strong><?= $trip['area_ha'] ? number_format((float)$trip['area_ha'], 1, ',', '.') . ' ha' : '–' ?></strong></div>
             <div class="itd-info-row"><span>GPS-Punkte</span><strong><?= number_format($gpsCount) ?></strong></div>
+            <?php if ($gnssRatio !== null): ?>
+            <div class="itd-info-row">
+              <span>GNSS-Qualität</span>
+              <strong class="<?= $gnssRatio >= 90 ? 'itd-color-green' : ($gnssRatio >= 60 ? 'itd-color-amber' : 'itd-color-red') ?>">
+                <?= $gnssRatio ?> % GNSS-Modul
+              </strong>
+            </div>
+            <?php endif; ?>
+            <?php if ($avgAccuracy !== null): ?>
+            <div class="itd-info-row"><span>Ø GNSS-Genauigkeit</span><strong>± <?= number_format($avgAccuracy, 1, ',', '.') ?> m</strong></div>
+            <?php endif; ?>
+            <?php if ($avgSatellites !== null): ?>
+            <div class="itd-info-row"><span>Ø Satelliten</span><strong><?= number_format($avgSatellites, 0) ?></strong></div>
+            <?php endif; ?>
           </div>
         </div>
         <div class="col-md-6">
@@ -345,6 +410,52 @@ require BASE_PATH . '/templates/layout.php';
           </div>
         </div>
         <?php endif; ?>
+        <div class="col-12">
+          <div class="itd-card">
+            <div class="itd-card-header">
+              <span class="itd-card-title">📄 Signierte PDF-Exporte (<?= count($pdfExports) ?>)</span>
+            </div>
+            <?php if (!$pdfExports): ?>
+            <div class="p-3 text-muted small">Für diese Fahrt wurde noch kein signiertes PDF exportiert.</div>
+            <?php else: ?>
+            <div class="table-responsive">
+              <table class="itd-table">
+                <thead>
+                  <tr>
+                    <th>Exportzeitpunkt</th>
+                    <th>Exportiert von</th>
+                    <th>Datei</th>
+                    <th>Systemsignatur</th>
+                    <th>PDF-Prüfsumme</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <?php foreach ($pdfExports as $export): ?>
+                  <tr>
+                    <td class="text-muted small"><?= (new DateTime($export['exported_at']))->format('d.m.Y H:i:s') ?> Uhr</td>
+                    <td>
+                      <strong><?= e($export['exported_by_username']) ?></strong>
+                      <?php if ($export['exported_by_user_id']): ?>
+                      <small class="text-muted d-block">Benutzer-ID <?= (int)$export['exported_by_user_id'] ?></small>
+                      <?php endif; ?>
+                    </td>
+                    <td>
+                      <?= e($export['filename']) ?>
+                      <small class="text-muted d-block"><?= number_format((int)$export['file_size'] / 1024, 1, ',', '.') ?> KB</small>
+                    </td>
+                    <td><code class="small" title="<?= e($export['signature']) ?>"><?= e(substr($export['signature'], 0, 16)) ?>…</code></td>
+                    <td><code class="small" title="<?= e($export['pdf_sha256']) ?>"><?= e(substr($export['pdf_sha256'], 0, 16)) ?>…</code></td>
+                  </tr>
+                  <?php endforeach; ?>
+                </tbody>
+              </table>
+            </div>
+            <div class="px-3 pb-3 text-muted small">
+              Die SHA-256-Prüfsumme identifiziert die heruntergeladene PDF-Datei eindeutig. Die vollständigen Werte werden beim Überfahren angezeigt.
+            </div>
+            <?php endif; ?>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -353,7 +464,6 @@ require BASE_PATH . '/templates/layout.php';
 
 </div><!-- .itd-page -->
 
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 <script>
@@ -361,6 +471,6 @@ const GPS_POINTS  = <?= json_encode($leafletPoints, JSON_UNESCAPED_UNICODE) ?>;
 const EVENTS      = <?= json_encode($leafletEvents,  JSON_UNESCAPED_UNICODE) ?>;
 const CHART_DATA  = <?= json_encode($chartData,      JSON_UNESCAPED_UNICODE) ?>;
 </script>
-<script src="/assets/js/trip_detail.js"></script>
+<script src="/assets/js/trip_detail.js?v=<?= filemtime(BASE_PATH . '/public/assets/js/trip_detail.js') ?>"></script>
 </body>
 </html>
