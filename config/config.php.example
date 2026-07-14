@@ -11,17 +11,29 @@ define('DB_PASS', 'BITTE_AENDERN');
 define('DB_CHARSET', 'utf8mb4');
 
 // ─── Anwendung ─────────────────────────────────────────────────────────────────
-define('APP_NAME', 'ITD Landmaschinen Manager');
-define('APP_VERSION', '1.0.0');
+define('APP_NAME', 'Landmaschinenmanager');
+define('APP_PROVIDER', 'IT-Design');
+define('APP_VERSION', '1.1.0');
 define('APP_DEBUG', false);      // auf true setzen für Entwicklung
 define('APP_TIMEZONE', 'Europe/Berlin');
+define('APP_MAINTENANCE_MODE', false);
+define('APP_MAINTENANCE_MESSAGE', 'Wir führen gerade Wartungsarbeiten und Qualitätsverbesserungen durch. Das Portal ist in Kürze wieder verfügbar.');
 
 // ─── Session ───────────────────────────────────────────────────────────────────
 define('SESSION_LIFETIME', 7200);   // 2 Stunden in Sekunden
 define('SESSION_NAME', 'itd_lm_session');
 
-// ─── API ───────────────────────────────────────────────────────────────────────
-define('API_TOKEN_LIFETIME', 86400 * 30);   // 30 Tage
+// Pflicht: eigener geheimer Schlüssel für signierte PDF-Exporte (HMAC-SHA-256,
+// 64 Hex-Zeichen = 32 Byte). MUSS unabhängig von DB_PASS sein, da sonst jeder mit
+// Datenbankzugriff gültige "Systemsignaturen" fälschen könnte.
+// Erzeugen mit: php -r "echo bin2hex(random_bytes(32));"
+define('PDF_SIGNING_KEY', 'HIER_EINEN_LANGEN_ZUFAELLIGEN_SCHLUESSEL_EINTRAGEN_64_HEX_ZEICHEN');
+
+// Pflicht: eigener geheimer Schlüssel zur Verschlüsselung angezeigter API-Token
+// (AES-256, 64 Hex-Zeichen = 32 Byte). MUSS unabhängig von DB_PASS sein, da sonst
+// jeder mit Datenbankzugriff auch gespeicherte API-Token entschlüsseln könnte.
+// Erzeugen mit: php -r "echo bin2hex(random_bytes(32));"
+define('TOKEN_ENC_KEY', 'HIER_EINEN_LANGEN_ZUFAELLIGEN_SCHLUESSEL_EINTRAGEN_64_HEX_ZEICHEN');
 
 if (!defined('BASE_PATH')) {
     define('BASE_PATH', dirname(__DIR__));

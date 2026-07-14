@@ -5,13 +5,55 @@
   // ─── Leaflet Karte ──────────────────────────────────────────────────────────
   const mapEl = document.getElementById('map');
   if (!mapEl || typeof GPS_POINTS === 'undefined') return;
+  if (typeof L === 'undefined') {
+    mapEl.innerHTML = '<div style="display:grid;place-items:center;height:100%;padding:24px;text-align:center;background:#eef3e9;color:#5a6b5a;border-radius:10px;">Die Kartenbibliothek konnte nicht geladen werden. Bitte Internetverbindung prüfen und die Seite neu laden.</div>';
+    return;
+  }
 
   const map = L.map('map', { zoomControl: true });
+  const refreshMapSize = () => map.invalidateSize({ pan: false });
+  window.addEventListener('load', () => setTimeout(refreshMapSize, 50), { once: true });
+  window.addEventListener('resize', refreshMapSize, { passive: true });
+  setTimeout(refreshMapSize, 0);
 
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-    maxZoom: 19,
-  }).addTo(map);
+  // ─── Kartenschichten ────────────────────────────────────────────────────────
+  const layers = {
+    satellite: L.tileLayer(
+      'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      {
+        attribution: '&copy; <a href="https://www.esri.com">Esri</a>, Maxar, Earthstar Geographics',
+        maxZoom: 19,
+      }
+    ),
+    topo: L.tileLayer(
+      'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+      {
+        attribution: 'Kartendaten: &copy; <a href="https://openstreetmap.org/copyright">OpenStreetMap</a>-Mitwirkende, <a href="http://viewfinderpanoramas.org">SRTM</a> | Kartenstil: &copy; <a href="https://opentopomap.org">OpenTopoMap</a> (CC-BY-SA)',
+        maxZoom: 17,
+      }
+    ),
+    street: L.tileLayer(
+      'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+      {
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>-Mitwirkende',
+        maxZoom: 19,
+      }
+    ),
+  };
+
+  // Satellit als Standard
+  layers.satellite.addTo(map);
+
+  // Schicht-Umschalter oben rechts
+  L.control.layers(
+    {
+      '🛰️ Satellit':   layers.satellite,
+      '🗻 Topografie': layers.topo,
+      '🗺️ Straße':     layers.street,
+    },
+    null,
+    { position: 'topright', collapsed: false }
+  ).addTo(map);
 
   // ─── Fahrspur ─────────────────────────────────────────────────────────────
   if (GPS_POINTS.length > 0) {
@@ -25,18 +67,18 @@
 
     if (workingCoords.length > 0) {
       L.polyline(workingCoords, {
-        color: '#2d5a27',
+        color: '#00ff88',
         weight: 2.5,
-        opacity: 0.85,
+        opacity: 0.9,
       }).addTo(map);
     }
 
     if (headlandCoords.length > 0) {
       L.polyline(headlandCoords, {
-        color: '#7ab070',
+        color: '#ffdd44',
         weight: 2,
-        opacity: 0.6,
-        dashArray: '5, 5',
+        opacity: 0.7,
+        dashArray: '6, 5',
       }).addTo(map);
     }
 
@@ -95,15 +137,15 @@
   const legend = L.control({ position: 'bottomright' });
   legend.onAdd = function () {
     const div = L.DomUtil.create('div');
-    div.style.cssText = 'background:rgba(255,255,255,.92); padding:10px 14px; border-radius:8px; font-size:12px; box-shadow:0 2px 6px rgba(0,0,0,.15);';
+    div.style.cssText = 'background:rgba(20,30,20,.88); color:#eee; padding:10px 14px; border-radius:8px; font-size:12px; box-shadow:0 2px 8px rgba(0,0,0,.4);';
     div.innerHTML = `
-      <div style="font-weight:700; margin-bottom:6px; color:#333;">Legende</div>
-      <div><span style="display:inline-block;width:12px;height:3px;background:#27ae60;border-radius:2px;margin-right:6px;vertical-align:middle;"></span>Startpunkt</div>
-      <div><span style="display:inline-block;width:12px;height:3px;background:#2980b9;border-radius:2px;margin-right:6px;vertical-align:middle;"></span>Endpunkt</div>
-      <div><span style="display:inline-block;width:12px;height:3px;background:#2d5a27;border-radius:2px;margin-right:6px;vertical-align:middle;"></span>Arbeitsspur</div>
-      <div><span style="display:inline-block;width:12px;height:3px;background:#7ab070;border-radius:2px;margin-right:6px;vertical-align:middle;border-top:2px dashed #7ab070;"></span>Wendefahrt</div>
-      <div><span style="display:inline-block;width:12px;height:12px;background:#c0392b;border-radius:50%;margin-right:6px;vertical-align:middle;"></span>Störung</div>
-      <div><span style="display:inline-block;width:12px;height:12px;background:#d4870a;border-radius:50%;margin-right:6px;vertical-align:middle;"></span>Gebläse</div>`;
+      <div style="font-weight:700; margin-bottom:6px;">Legende</div>
+      <div style="margin-bottom:3px;"><span style="display:inline-block;width:18px;height:3px;background:#27ae60;border-radius:2px;margin-right:6px;vertical-align:middle;"></span>Startpunkt</div>
+      <div style="margin-bottom:3px;"><span style="display:inline-block;width:18px;height:3px;background:#2980b9;border-radius:2px;margin-right:6px;vertical-align:middle;"></span>Endpunkt</div>
+      <div style="margin-bottom:3px;"><span style="display:inline-block;width:18px;height:3px;background:#00ff88;border-radius:2px;margin-right:6px;vertical-align:middle;"></span>Arbeitsspur</div>
+      <div style="margin-bottom:3px;"><span style="display:inline-block;width:18px;height:2px;border-top:2px dashed #ffdd44;margin-right:6px;vertical-align:middle;"></span>Wendefahrt</div>
+      <div style="margin-bottom:3px;"><span style="display:inline-block;width:10px;height:10px;background:#c0392b;border-radius:50%;margin-right:6px;vertical-align:middle;"></span>Störung</div>
+      <div><span style="display:inline-block;width:10px;height:10px;background:#d4870a;border-radius:50%;margin-right:6px;vertical-align:middle;"></span>Gebläse</div>`;
     return div;
   };
   legend.addTo(map);
@@ -123,7 +165,6 @@
       borderWidth: 2,
     };
 
-    // Geschwindigkeit
     const ctxSpeed = document.getElementById('chartSpeed');
     if (ctxSpeed) {
       new Chart(ctxSpeed, {
@@ -143,7 +184,6 @@
       });
     }
 
-    // Gebläsedruck
     const ctxBlower = document.getElementById('chartBlower');
     if (ctxBlower) {
       new Chart(ctxBlower, {
@@ -163,7 +203,6 @@
       });
     }
 
-    // Saatmenge
     const ctxSeedRate = document.getElementById('chartSeedRate');
     if (ctxSeedRate) {
       new Chart(ctxSeedRate, {
@@ -212,7 +251,6 @@
     };
   }
 
-  // Diagramme beim Wechsel zum Chart-Tab bauen
   if (chartTabBtn) {
     chartTabBtn.addEventListener('shown.bs.tab', buildCharts);
   }

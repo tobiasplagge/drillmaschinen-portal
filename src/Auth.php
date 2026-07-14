@@ -20,25 +20,50 @@ class Auth
         }
     }
 
-    public static function login(string $username, string $password): bool
+    public static function login(string $username, string $password): string|false
     {
         $row = Database::fetchOne(
-            'SELECT id, username, password_hash, role FROM users WHERE username = ? AND active = 1',
+            'SELECT id, username, password_hash, role, totp_secret FROM users WHERE username = ? AND active = 1',
             [$username]
         );
         if (!$row || !password_verify($password, $row['password_hash'])) {
             return false;
         }
-        session_regenerate_id(true);
-        $_SESSION['user_id']   = $row['id'];
-        $_SESSION['username']  = $row['username'];
-        $_SESSION['role']      = $row['role'];
-        $_SESSION['logged_in'] = true;
+        if (!empty($row['totp_secret'])) {
+            $_SESSION['mfa_pending'] = [
+                'id'       => (int)$row['id'],
+                'username' => $row['username'],
+                'role'     => $row['role'],
+            ];
+            return 'mfa_required';
+        }
+        self::finalizeLogin((int)$row['id'], $row['username'], $row['role']);
+        return 'ok';
+    }
 
-        Database::query(
-            'UPDATE users SET last_login = NOW() WHERE id = ?',
-            [$row['id']]
+    private static function finalizeLogin(int $id, string $username, string $role): void
+    {
+        session_regenerate_id(true);
+        $_SESSION['user_id']   = $id;
+        $_SESSION['username']  = $username;
+        $_SESSION['role']      = $role;
+        $_SESSION['logged_in'] = true;
+        Database::query('UPDATE users SET last_login = NOW() WHERE id = ?', [$id]);
+    }
+
+    public static function verifyMfa(string $code): bool
+    {
+        $pending = $_SESSION['mfa_pending'] ?? null;
+        if (!$pending) return false;
+        $row = Database::fetchOne(
+            'SELECT totp_secret FROM users WHERE id = ? AND active = 1',
+            [$pending['id']]
         );
+        if (!$row || !Totp::verify((string)$row['totp_secret'], $code)) {
+            return false;
+        }
+        self::finalizeLogin($pending['id'], $pending['username'], $pending['role']);
+        unset($_SESSION['mfa_pending']);
         return true;
     }
 
@@ -96,6 +121,46 @@ class Auth
         return hash('sha256', $rawToken);
     }
 
+    private static function tokenEncKey(): string
+    {
+        if (!defined('TOKEN_ENC_KEY') || strlen((string)TOKEN_ENC_KEY) !== 64) {
+            throw new RuntimeException('TOKEN_ENC_KEY ist nicht konfiguriert (siehe config.php.example).');
+        }
+        return hex2bin(TOKEN_ENC_KEY);
+    }
+
+    public static function encryptToken(string $raw): string
+    {
+        $key = self::tokenEncKey();
+        $iv  = random_bytes(16);
+        $enc = openssl_encrypt($raw, 'AES-256-CBC', $key, OPENSSL_RAW_DATA, $iv);
+        return base64_encode($iv . $enc);
+    }
+
+    public static function decryptToken(string $stored): string|false
+    {
+        $data = base64_decode($stored, true);
+        if ($data === false || strlen($data) < 17) return false;
+        $key = self::tokenEncKey();
+        $iv  = substr($data, 0, 16);
+        $dec = openssl_decrypt(substr($data, 16), 'AES-256-CBC', $key, OPENSSL_RAW_DATA, $iv);
+        return $dec === false ? false : $dec;
+    }
+
+    // Einmalige Migrationshilfe für die "Token-Schlüssel migrieren"-Aktion in den
+    // Einstellungen: entschlüsselt mit dem alten, aus DB_PASS abgeleiteten Schlüssel
+    // (vor dem TOKEN_ENC_KEY-Fix). Kann entfernt werden, sobald keine Bestandsdaten
+    // mehr mit dem alten Schlüssel verschlüsselt sind.
+    public static function decryptTokenLegacy(string $stored): string|false
+    {
+        $data = base64_decode($stored, true);
+        if ($data === false || strlen($data) < 17) return false;
+        $key = hex2bin(hash('sha256', DB_PASS . ':itd-lm-token-enc-v1'));
+        $iv  = substr($data, 0, 16);
+        $dec = openssl_decrypt(substr($data, 16), 'AES-256-CBC', $key, OPENSSL_RAW_DATA, $iv);
+        return $dec === false ? false : $dec;
+    }
+
     public static function validateApiToken(string $rawToken): array|false
     {
         $hash = self::hashToken($rawToken);
@@ -104,6 +169,17 @@ class Auth
              WHERE api_token_hash = ? AND active = 1
                AND (api_token_expires_at IS NULL OR api_token_expires_at > NOW())',
             [$hash]
+        );
+    }
+
+    // Aktualisiert Monitoring-Felder bei jeder erfolgreichen Token-Nutzung
+    // (kein Ablauf mehr vorgesehen – dient nur der Sichtbarkeit ungewöhnlicher Nutzung).
+    public static function recordApiUsage(int $userId): void
+    {
+        $ip = $_SERVER['REMOTE_ADDR'] ?? null;
+        Database::query(
+            'UPDATE users SET api_last_used_at = NOW(), api_last_ip = ? WHERE id = ?',
+            [$ip, $userId]
         );
     }
 
@@ -118,6 +194,7 @@ class Auth
         if (preg_match('/^Bearer\s+(.+)$/i', $header, $m)) {
             $user = self::validateApiToken(trim($m[1]));
             if ($user) {
+                self::recordApiUsage((int)$user['id']);
                 return $user;
             }
         }
